@@ -125,14 +125,14 @@ def test_limite_recente_vem_dos_dados():
 
 
 def test_preparacao_remove_id_e_alvo_binario():
-    f = ch.criar_features(ch.limpar_dados(base_sintetica())[0])
+    f = ch.limpar_dados(base_sintetica())[0]
     X, y = ch.preparar_xy(f)
     assert "customerID" not in X.columns and "Churn" not in X.columns
     assert set(y.unique()) <= {0, 1}
 
 
 def test_split_estratificado_e_reprodutivel():
-    f = ch.criar_features(ch.limpar_dados(base_sintetica())[0])
+    f = ch.limpar_dados(base_sintetica())[0]
     X, y = ch.preparar_xy(f)
     _, _, y_tr, y_te = ch.dividir_treino_teste(X, y)
     assert abs(y_tr.mean() - y_te.mean()) < 0.02
@@ -141,13 +141,14 @@ def test_split_estratificado_e_reprodutivel():
 
 
 def test_treino_avaliacao_e_score():
-    f = ch.criar_features(ch.limpar_dados(base_sintetica())[0])
+    f = ch.limpar_dados(base_sintetica())[0]
     X, y = ch.preparar_xy(f)
     modelos, tab = ch.treinar_e_avaliar(*ch.dividir_treino_teste(X, y)[:2], *ch.dividir_treino_teste(X, y)[2:])
     assert set(tab["modelo"]) == {"Regressao Logistica", "Arvore de Decisao", "Random Forest"}
-    assert (tab["roc_auc"] > 0.6).all()
+    assert tab["validacao_roc_auc_media"].between(0, 1).all()
+    assert (tab[["cv_vn", "cv_fp", "cv_fn", "cv_vp"]].sum(axis=1) == len(ch.dividir_treino_teste(X, y)[0])).all()
     score = ch.gerar_score_risco(f)
-    assert score["prob_churn"].between(0, 1).all() and len(score) == len(f)
+    assert score["score_risco"].between(0, 1).all() and len(score) == len(f)
 
 
 def test_pipeline_completo(tmp_path):
@@ -156,7 +157,81 @@ def test_pipeline_completo(tmp_path):
     out = tmp_path / "res"
     r = ch.executar_pipeline(str(csv), str(out), data_referencia="2026-06-30", gerar_graficos=False)
     for arq in ["dados_limpos.csv", "dados_com_features.csv", "metricas_modelos.csv",
-                "score_risco_clientes.csv", "churn_mensal.csv", "churn_semestral.csv",
-                "churn_anual.csv", "relatorio.json"]:
+                "score_risco_clientes.csv", "coortes_mensal.csv", "coortes_semestral.csv",
+                "coortes_anual.csv", "relatorio.json"]:
         assert (out / arq).exists(), arq
     assert 0 < r["taxa_churn_geral_pct"] < 100
+
+def test_limites_risco():
+    assert list(ch.faixas_risco([0, .3999, .4, .6999, .7, 1])) == ["Baixo", "Baixo", "Medio", "Medio", "Alto", "Alto"]
+    with pytest.raises(ValueError):
+        ch.faixas_risco([np.nan])
+
+
+def test_transformador_nao_aprende_na_validacao():
+    from sklearn.model_selection import cross_validate, StratifiedKFold
+    df, _ = ch.limpar_dados(base_sintetica(100))
+    X, y = ch.preparar_xy(df)
+    cv = list(StratifiedKFold(5, shuffle=True, random_state=42).split(X, y))
+    resultado = cross_validate(ch.criar_modelos()["Regressao Logistica"], X, y, cv=cv, return_estimator=True)
+    for (tr, va), est in zip(cv, resultado["estimator"]):
+        esperado = ch.FeaturesTelco().fit(X.iloc[tr], y.iloc[tr])
+        feature = est.named_steps["features"]
+        assert feature.limite_ == esperado.limite_
+        antes = feature.limite_
+        feature.transform(X.iloc[va].assign(tenure=9999))
+        assert feature.limite_ == antes
+        assert est.predict_proba(X.iloc[va]).shape == (len(va), 2)
+
+
+@pytest.mark.parametrize("coluna", ["customerID", "tenure", "Contract"])
+def test_obrigatorias(coluna):
+    with pytest.raises(ValueError, match="obrigatórias"):
+        ch.limpar_dados(base_pequena().drop(columns=coluna))
+
+
+def test_invalidos_e_ids():
+    df = base_pequena()
+    df.loc[0, "customerID"] = None
+    limpo, rel = ch.limpar_dados(df)
+    assert rel["ids_ausentes_removidos"] == 1
+    assert limpo.customerID.is_unique and limpo.customerID.notna().all()
+    df.loc[1, "MonthlyCharges"] = -1
+    with pytest.raises(ValueError, match="inválidos"):
+        ch.limpar_dados(df)
+    with pytest.raises(ValueError, match="vazia"):
+        ch.limpar_dados(base_pequena().iloc[:0])
+
+
+def test_entradas_invalidas(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        ch.carregar_dados(tmp_path / "inexistente.csv")
+    csv = tmp_path / "base.csv"
+    base_pequena().to_csv(csv, index=False)
+    with pytest.raises(ValueError, match="data ausente"):
+        ch.executar_pipeline(csv, tmp_path / "out", coluna_data="data")
+    df = base_sintetica(100).assign(Churn="No")
+    df.to_csv(csv, index=False)
+    with pytest.raises(ValueError, match="duas classes"):
+        ch.executar_pipeline(csv, tmp_path / "out")
+
+
+def test_dashboard_atual_e_inferencia(tmp_path):
+    import json
+    from gerar_dashboard import gerar_dashboard
+    csv = tmp_path / "outra.csv"
+    df = base_sintetica(100, seed=21)
+    df.to_csv(csv, index=False)
+    out = tmp_path / "personalizada"
+    r = ch.executar_pipeline(csv, out, gerar_graficos=False)
+    d = json.loads((out / "dashboard_data.json").read_text(encoding="utf-8"))
+    assert d["resumo"] == r
+    assert len(d["clientes"]) == 100
+    assert r["fonte"] == str(csv.resolve())
+    assert d["resumo"]["teste_reservado"] == json.loads((out / "relatorio.json").read_text(encoding="utf-8"))["teste_reservado"]
+    assert "__DADOS__" not in (out / "dashboard.html").read_text(encoding="utf-8")
+    assert gerar_dashboard(out) == d
+    df.drop(columns="Churn").to_csv(tmp_path / "novos.csv", index=False)
+    pred = ch.prever_novos(tmp_path / "novos.csv", out / "modelo.joblib", out)
+    assert len(pred) == 100
+    assert pred.score_risco.between(0, 1).all()

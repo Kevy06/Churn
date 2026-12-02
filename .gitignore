@@ -6,3 +6,7 @@ resultados/
 Documentos Mineração/
 Documentos Mineraçao/
 Documentos Mineracao/
+
+resultados-alternativos/
+.pytest_tmp/
+.pytest_tmp_*/
